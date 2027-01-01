@@ -4,3 +4,14 @@ pillow>=10.0
 qrcode>=7.4
 # 可选：网易云 eapi 兜底接口的 AES 加密（不装也不影响主路径）
 cryptography>=41.0
+
+# GUI（默认）。NiceGUI 在本地起 Web 服务并自动开浏览器，
+# 不需要额外下载任何前端运行时。
+nicegui>=3.0
+
+# 可选：Flet 界面（python main.py --flet）。
+# 注意 flet 的桌面模式需要 flet-web 前端资源；网络受限时可能装不全，
+# 装不全可手动执行：pip install "flet[all]==0.28.3"
+# flet>=0.28.3
+# flet-desktop>=0.28.3
+# flet-web>=0.28.3

@@ -4,6 +4,125 @@
 
 本项目遵循[语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [0.5.0] - 2027-01-02
+
+### 变更 · GUI 改用 NiceGUI / 单群与单私聊独立配置 / 群玩法中心
+
+本版本整合了 0.2.0–0.4.0 的全部改动，并把版本号统一为 0.5.0：
+
+- **NiceGUI 界面**（`aafm_qq/nicegui_app.py`，`python main.py` 后打开 `http://127.0.0.1:8610`）；
+  保留 `--tk` / `--flet` 旧界面，新增 `--port` / `--no-browser` 与远程部署用的 `run_web.py`。
+- **单群 / 单私聊独立配置**（`aafm_qq/scopes.py`）：每个群、每个私聊对象可覆盖 AI 源、提示词、
+  触发方式、上下文、联网与各功能开关，未填继承全局；数据存 `scopes.json`（已 gitignore）。
+- **群玩法中心**（`aafm_qq/play.py`，`play.db`）与斜杠命令触发词（详见下方原 0.4.0 记录）。
+
+### Added · Play center / NiceGUI / per-scope config
+
+- Play center (`aafm_qq/play.py`), NiceGUI UI (`aafm_qq/nicegui_app.py`), per-group/per-private overrides (`aafm_qq/scopes.py`).
+- Version bumped to **0.5.0** (`aafm_qq/__init__.py`, `package.json`, READMEs, changelogs).
+
+
+### 新增 · 群玩法中心（`aafm_qq/play.py`，SQLite `play.db`）
+
+- 新增「玩法」页（NiceGUI）与配置段 `play`，所有命令为本地规则、不经过大模型。
+- 共 16 项玩法：**每日签到（积分 + 连签加成）、积分查询、个人资料、每日任务、积分商店、
+  补签卡、翻倍卡、今日运势、排行榜（积分/连签/好感）、猜拳、骰子、群红包、每日答题、
+  每日抽奖、称号系统、玩法帮助**。
+- 聊天本身也累计少量积分（有每日上限），任务进度自动统计。
+- 玩法签到复用好感度每日签到（仍受单群覆盖里的「启用每日签到」开关约束）。
+
+### 变更 · 群命令触发词统一为斜杠命令
+
+- 默认触发词从方括号改为斜杠：`/点歌` `/好感度` `/签到` `/视频推荐`，以及玩法中心的
+  `/积分` `/我的` `/商店` `/购买` `/补签` `/翻倍卡` `/运势` `/排行榜` `/任务` `/领取`
+  `/猜拳` `/骰子` `/红包` `/抢红包` `/答题` `/答案` `/抽奖` `/称号` `/玩法`。
+- 玩法帮助支持别名 `/帮助`（`play.helpAlias`，与 `/玩法` 等价，可在「玩法」页修改）。
+- 规则不变：消息**以触发词开头**才触发，触发词仍可在界面里改成任意字符串。
+- AI 群友的聊天触发词 `[AI]` 保持原样（它不是命令）。
+
+### 测试
+
+- 新增 `tests/test_play.py`：覆盖全部玩法、冷却/每日限制、数据持久化、开关关闭与
+  `Interactions` 集成；`tests/test_nicegui_pages.py` 适配 7 个页面。
+
+## [0.3.0] - 2026-11-19
+
+### 变更 · GUI 改用 NiceGUI（`aafm_qq/nicegui_app.py`）
+
+- 默认界面从 Flet 换成 **NiceGUI**：运行 `python main.py` 会在
+  `http://127.0.0.1:8610` 起本地服务并自动打开浏览器。
+- **换掉 Flet 的原因**：Flet 的桌面模式依赖 `flet-web` 前端资源包，它会试图在运行时自动
+  安装；在网络受限 / 目录无写权限的环境里会失败（`WinError 5`），导致窗口一片空白。
+  NiceGUI 的静态资源随包分发，**不需要额外下载**，装上就能用。
+- 界面结构不变：左侧导航 **连接 / AI 配置 / 互动 / 杂项 / 群私聊 / 日志**，
+  每页是一个 `PageView` 子类（`build()` / `gather()`）。
+- 新增启动参数：`--port N` 指定端口、`--no-browser` 不自动开浏览器、`--tk` 用旧 tkinter 界面、
+  `--flet` 用 Flet 界面。Flet 与 tkinter 界面都保留。
+
+### 修复 · NiceGUI 在受限环境下起不来
+
+- NiceGUI 的 `run.setup()` 会创建 `ProcessPoolExecutor`，只捕获 `NotImplementedError`；
+  在禁止命名管道的环境（如受限沙箱）会抛 `PermissionError`（`WinError 5`），**整个应用启动失败**。
+  现在打了一个补丁（`patch_nicegui_process_pool`）：进程池不可用时退化为单进程，程序照常启动。
+
+### 修复 · 测试暴露的两个缺陷
+
+- `ScopePage` 引用了未初始化的 `self.store`，打开「群/私聊」页会 `AttributeError`。已修。
+- `PageView.gather()` 在基类里直接 `raise NotImplementedError`，导致「互动」页点保存就报错。
+  改为提供默认实现（把登记的字段按 `config_forms` 写回），有特殊映射的页面再覆写。
+
+### 工程
+
+- `requirements.txt`：主依赖改为 `nicegui>=3.0`；Flet 相关依赖改为可选注释，
+  避免用户被迫下载装不全的前端资源。
+- 新增测试：`tests/test_nicegui_pages.py`（逐页构建 + 作用域增删改 + 私聊隐藏分组）、
+  `tests/test_nicegui_http.py`（服务与静态资源可访问）。
+
+## [0.2.0] - 2026-11-19
+
+### 新增 · GUI 改用 Flet（`aafm_qq/flet_app.py`）
+
+- tkinter 界面整体重写为 **Flet 0.28**：深色主题、左侧 `NavigationRail` 导航、卡片式分组，
+  窗口可缩放且随内容自适应。
+- 入口 `main.py` 默认启动 Flet；`python main.py --tk` 仍可用旧界面，Flet 导入失败时自动回退。
+- GUI 拆成页面类（`ConnectPage` / `AiPage` / `InteractPage` / `MiscPage` / `ScopePage` / `LogPage`），
+  每页实现 `load()` / `gather()`，`App` 只负责装配——原先 1172 行的单类拆开了。
+- 控件 ↔ 配置的往返逻辑抽到 **`aafm_qq/config_forms.py`**（与 UI 无关），
+  tkinter 版和 Flet 版共享同一套字段映射，不会出现两个界面存出的 `config.json` 不一致。
+- 依赖：`requirements.txt` 增加 `flet` / `flet-desktop` / `flet-web`
+  （缺 `flet-web` 时桌面窗口会是空白）。
+
+### 新增 · 单群 / 单私聊 独立配置（`aafm_qq/scopes.py` + 「群/私聊」页）
+
+- **每个群、每个私聊对象**都可以单独覆盖全局配置：AI 源（提供方/地址/密钥/模型/温度/maxTokens）、
+  基础提示词、触发方式（触发词/正则/被@/每条都回/概率/冷却/@ 与引用）、上下文与长度、
+  联网搜索、以及点歌/好感度/签到/视频推荐/拍一拍/自动同意的开关。
+- **不填 = 继承全局**。界面用「勾选某分组 = 覆盖全局」表达：不勾选时该组控件置灰并显示全局值。
+- 存储为独立的 **`scopes.json`**（已 gitignore），与 `config.json` 解耦——清空 `config.json` 不会丢群配置。
+- 三态语义：用 `OMIT` 哨兵区分「未配置」与「显式关闭」，因此 `cooldown=0`、`atReply=false`
+  这类值能被正确保存（用 `if value:` 的朴素写法会把它们吞掉，见 `tests/` 与 `docs/`）。
+- 无覆盖时 `effective_*` 直接返回全局对象本身，零拷贝；有覆盖才合并并缓存，消息处理无额外开销。
+- 覆盖配置对 **已运行中的机器人立即生效**（`AiBot` / `Interactions` 每次事件解析一次）。
+- 私聊作用域下隐藏「自动同意 / 点歌 / 视频推荐」——这些依赖群号，语义不成立。
+
+### 修复
+
+- **私聊被群聊规则污染**：`_should_reply` 原先用 `elif` 串起群聊/私聊分支，
+  导致 `triggerRegex` 对私聊生效（实测：某个群配了正则「天气」，用户私聊说「今天天气咋样」也会触发）。
+  现在私聊是独立分支并提前 return，正则只作用于群聊。
+- **`privateAlwaysReply` 关闭后行为错误**：原先私聊消息会掉进群聊触发词判断，
+  现在按「私聊自身触发规则」判断，不再借用群聊正则。
+- **回复引号裁剪不对称**：`_clean` 原先 `.strip('"“”')` 会把 `他说“你好”` 变成 `他说“你好`，
+  改为只剥成对的引号。
+- **分条切分劈开 emoji**：`_split_reply` 按码点切分，可能把一个 emoji 的高低位代理切成两半，已修。
+
+### 工程
+
+- 新增 `tests/`：作用域三态语义、`config_forms` 往返、`AiBot` 覆盖与触发回归、
+  Flet 无头冒烟（构建全部页面 + 作用域增删改）。全部为纯本地测试，不需要 QQ 或网络。
+- 新增 `docs/`：`PER_SCOPE_CONFIG_PLAN.md`（架构方案）、`GUI_REDESIGN.md`（界面设计）、
+  `scope_proto.py` / `scope_bug_proof.py`（可运行的设计验证脚本）。
+
 ## [0.1.3] - 2026-10-27
 
 ### 新增 · 引用回复（零成本、最像真人）

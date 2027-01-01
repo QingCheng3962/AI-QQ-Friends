@@ -55,6 +55,21 @@ class Controller:
         # 拍一拍：同一群两次之间的冷却（风控）
         self._last_poke_at: Dict[str, float] = {}
         self._poke_lock = threading.Lock()
+        # 单群 / 单私聊覆盖配置（aafm_qq.scopes.ScopeStore），由 GUI 注入
+        self.scopes: Optional[object] = None
+
+    # ------------------------------------------------------------------
+    def attach_scopes(self, scopes: Optional[object]) -> None:
+        """接入覆盖配置，并同步给 AiBot / Interactions。"""
+        self.scopes = scopes
+        try:
+            self.ai.attach_scopes(scopes)
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            self.interactions.attach_scopes(scopes)
+        except Exception:  # noqa: BLE001
+            pass
 
     # ------------------------------------------------------------------
     # Logging: every line shown in the GUI is also buffered for the .log file.
@@ -518,8 +533,18 @@ class Controller:
     # ------------------------------------------------------------------
     # 拍一拍（完全不经过大模型：被拍回拍 / 好感度高的群友说话时偶尔拍一下）
     # ------------------------------------------------------------------
-    def _poke_cool_ok(self, group_id: str, now: float) -> bool:
-        cool = float(getattr(self.config.poke, 'cooldownSeconds', 0) or 0)
+    def _effective_poke(self, group_id: str):
+        cfg = self.config.poke
+        if self.scopes is None or not group_id:
+            return cfg
+        try:
+            return self.scopes.effective_poke(cfg, 'group', str(group_id))
+        except Exception:  # noqa: BLE001
+            return cfg
+
+    def _poke_cool_ok(self, group_id: str, now: float, cfg=None) -> bool:
+        cfg = cfg or self.config.poke
+        cool = float(getattr(cfg, 'cooldownSeconds', 0) or 0)
         with self._poke_lock:
             last = self._last_poke_at.get(group_id, 0.0)
             if cool and last and now - last < cool:
@@ -538,18 +563,18 @@ class Controller:
         return ok
 
     def _on_poke(self, ev: Dict[str, Any]) -> None:
-        cfg = self.config.poke
-        if not cfg.enabled or not cfg.pokeBack:
-            return
         if ev.get('isFromMe') or not ev.get('isTargetMe'):
             return
         group_id = str(ev.get('groupId') or '')
         user_id = str(ev.get('userId') or '')
         if not group_id or not user_id:
             return
+        cfg = self._effective_poke(group_id)
+        if not cfg.enabled or not cfg.pokeBack:
+            return
         if random.randint(1, 100) > max(0, min(100, int(cfg.pokeBackChance or 0))):
             return
-        if not self._poke_cool_ok(group_id, time.time()):
+        if not self._poke_cool_ok(group_id, time.time(), cfg):
             return
         name = self._qq_nicknames.get(user_id, '')
 
@@ -560,12 +585,12 @@ class Controller:
         threading.Thread(target=work, daemon=True).start()
 
     def _maybe_proactive_poke(self, ev: Dict[str, Any]) -> None:
-        cfg = self.config.poke
-        if not cfg.enabled or not cfg.proactive:
-            return
         group_id = str(ev.get('groupId') or '')
         user_id = str(ev.get('senderId') or '')
         if not group_id or not user_id:
+            return
+        cfg = self._effective_poke(group_id)
+        if not cfg.enabled or not cfg.proactive:
             return
         if user_id == str(getattr(self.ai, 'self_id', '') or ''):
             return
@@ -577,7 +602,7 @@ class Controller:
             return
         if random.randint(1, 100) > max(0, min(100, int(cfg.proactiveChance or 0))):
             return
-        if not self._poke_cool_ok(group_id, time.time()):
+        if not self._poke_cool_ok(group_id, time.time(), cfg):
             return
         name = ev.get('sender') or ''
 
@@ -600,6 +625,7 @@ class Controller:
         self.config.poke.validate()
         self.config.requests.validate()
         self.config.misc.validate()
+        self.config.play.validate()
         self.ai.load(self.config.ai)
         self.interactions.load(self.config)
         self._log('info', 'AI / 互动配置已重载。')

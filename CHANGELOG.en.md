@@ -4,6 +4,33 @@
 
 This project follows [Semantic Versioning](https://semver.org/).
 
+## [0.5.0] - 2027-01-02
+
+### Added · Play center (`aafm_qq/play.py`, SQLite `play.db`)
+
+- New **Play** page (NiceGUI) and `play` config section; every command is local rules and never goes through the LLM.
+- 16 activities: daily check-in (points + streak bonus), points, profile, daily tasks, points shop, make-up card, double card, fortune, leaderboards, rock-paper-scissors, dice, group red packets, quiz, lucky draw, titles, play help.
+- Chatting also earns a little points (daily cap), and task progress is tracked automatically.
+
+### Changed · Group commands now use slash triggers
+
+- Default triggers changed from brackets to slashes: `/点歌` `/好感度` `/签到` `/视频推荐`, plus the play-center commands `/积分` `/我的` `/商店` `/购买` `/补签` `/翻倍卡` `/运势` `/排行榜` `/任务` `/领取` `/猜拳` `/骰子` `/红包` `/抢红包` `/答题` `/答案` `/抽奖` `/称号` `/玩法`.
+- Play help has the alias `/帮助` (`play.helpAlias`, equivalent to `/玩法`).
+- Rules unchanged: a message must **start with** the trigger, and triggers remain editable in the UI.
+
+### Changed · GUI rewritten on NiceGUI (`aafm_qq/nicegui_app.py`)
+
+- `python main.py` serves the UI at `http://127.0.0.1:8610` in the browser; static assets ship with the package, so no runtime downloads are needed. The old tkinter (`--tk`) and Flet (`--flet`) UIs are still available.
+- New launch flags `--port`, `--no-browser`; `run_web.py` serves on a configurable host/port for remote deployment.
+
+### Added · Per-group / per-private-chat config (`aafm_qq/scopes.py`)
+
+- Each group or private chat can override the AI source, prompt, triggers, context, web search and feature switches; anything left unset inherits the global config (stored in git-ignored `scopes.json`).
+
+### Fixed
+
+- Private chats no longer inherit group regex triggers; quote trimming now only strips paired quotes; reply splitting no longer cuts through emoji surrogate pairs.
+
 ## [0.1.3] - 2026-10-27
 
 ### Added · Quote replies (zero cost, feels human)

@@ -82,6 +82,16 @@ class Affinity:
         with self._lock:
             return int(self._entry(group_id, user_id).get('score', self.config.start))
 
+    def top(self, group_id: str, limit: int = 10):
+        """本群好感度排行：[(user_id, score, name), ...]，按分数从高到低。"""
+        with self._lock:
+            bucket = self._data.get(str(group_id)) or {}
+            rows = [(str(uid), int((rec or {}).get('score', 0)),
+                     str((rec or {}).get('name') or ''))
+                    for uid, rec in bucket.items()]
+        rows.sort(key=lambda x: (-x[1], x[0]))
+        return rows[:max(1, int(limit))]
+
     @staticmethod
     def title(score: int) -> str:
         return affinity_title(int(score))

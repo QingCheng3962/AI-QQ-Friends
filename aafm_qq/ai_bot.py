@@ -50,7 +50,8 @@ class AiBot:
                  send_group: Callable[[str, str, str, str], bool],
                  on_log: Callable[[str, str], None],
                  affinity: Optional[object] = None,
-                 send_private: Optional[Callable[[str, str, str], bool]] = None):
+                 send_private: Optional[Callable[[str, str, str], bool]] = None,
+                 scopes: Optional[object] = None):
         self.config = config
         self._send_group = send_group   # (groupId, text, atSender, replyTo) -> bool
         # (userId, text, replyTo) -> bool；私聊（好友 / 临时会话）走这条
@@ -59,6 +60,9 @@ class AiBot:
         # Optional 好感度 store (aafm_qq.affinity.Affinity): used to colour the
         # persona prompt and to reward members who chat with the bot.
         self._affinity = affinity
+        # Optional 单群 / 单私聊覆盖配置（aafm_qq.scopes.ScopeStore）。为 None 时
+        # 全部走 self.config，行为与没有该功能时完全一致。
+        self._scopes = scopes
         self._q: "queue.Queue[dict]" = queue.Queue()
         self._thread: Optional[threading.Thread] = None
         self._running = False
@@ -70,6 +74,30 @@ class AiBot:
     # ------------------------------------------------------------------
     def load(self, config: AiConfig) -> None:
         self.config = config
+
+    def attach_scopes(self, scopes: Optional[object]) -> None:
+        """接入 / 断开覆盖配置。"""
+        self._scopes = scopes
+
+    @staticmethod
+    def scope_key(ev: dict):
+        """事件 -> (kind, id)，供 ScopeStore 查覆盖配置。"""
+        if ev.get('isPrivate'):
+            return ('private', str(ev.get('userId') or ''))
+        return ('group', str(ev.get('groupId') or ''))
+
+    def _effective(self, ev: dict) -> AiConfig:
+        """该会话实际生效的 AiConfig（有覆盖则合并，否则就是全局对象本身）。"""
+        if self._scopes is None:
+            return self.config
+        kind, sid = self.scope_key(ev)
+        if not sid:
+            return self.config
+        try:
+            return self._scopes.effective_ai(self.config, kind, sid)
+        except Exception as e:  # noqa: BLE001
+            self._log('warn', '覆盖配置解析失败，已用全局值: ' + str(e))
+            return self.config
 
     def start(self) -> None:
         if self._running:
@@ -90,8 +118,9 @@ class AiBot:
             self._q.put(ev)
 
     # ------------------------------------------------------------------
-    def _context(self, group_id: str) -> Deque[str]:
-        want = max(0, int(self.config.contextLength or 0))
+    def _context(self, group_id: str, cfg: Optional[AiConfig] = None) -> Deque[str]:
+        cfg = cfg or self.config
+        want = max(0, int(cfg.contextLength or 0))
         with self._lock:
             buf = self._contexts.get(group_id)
             if buf is None or buf.maxlen != want:
@@ -102,9 +131,10 @@ class AiBot:
     # ------------------------------------------------------------------
     # 上下文：按 token 预算取「触发消息之前的一段历史」
     # ------------------------------------------------------------------
-    def _build_history(self, group_id: str, budget: int) -> str:
+    def _build_history(self, group_id: str, budget: int,
+                       cfg: Optional[AiConfig] = None) -> str:
         """从最近往回取，直到用完 ``budget``；太长的那一行按句子裁。"""
-        lines = list(self._context(group_id))
+        lines = list(self._context(group_id, cfg))
         if not lines:
             return ''
         if budget <= 0:
@@ -126,10 +156,12 @@ class AiBot:
         picked.reverse()
         return '\n'.join(picked)
 
-    def _search_query(self, content: str) -> str:
+    def _search_query(self, content: str,
+                      cfg: Optional[AiConfig] = None) -> str:
         """把消息变成搜索词：去掉开头的触发词 / @，压成一跑，限长。"""
+        cfg = cfg or self.config
         text = (content or '').strip()
-        for tok in self._trigger_literals():
+        for tok in self._trigger_literals(cfg):
             if tok and text.lower().startswith(tok.lower()):
                 text = text[len(tok):].lstrip()
                 break
@@ -137,12 +169,12 @@ class AiBot:
         text = re.sub(r'\s+', ' ', text)
         return text[:80]
 
-    def _maybe_search(self, content: str) -> str:
+    def _maybe_search(self, content: str, cfg: Optional[AiConfig] = None) -> str:
         """按配置决定要不要联网搜。返回给模型看的文本（''=没搜/没结果）。"""
-        cfg = self.config
+        cfg = cfg or self.config
         if not cfg.searchEnabled:
             return ''
-        query = self._search_query(content)
+        query = self._search_query(content, cfg)
         if not query:
             return ''
         if (cfg.searchMode or 'keywords').lower() != 'always':
@@ -157,26 +189,32 @@ class AiBot:
         self._log('info', f'[联网搜索] 「{query}」→ {len(items)} 条结果')
         return websearch.format_results(items)
 
-    def _trigger_literals(self) -> List[str]:
+    def _trigger_literals(self, cfg: Optional[AiConfig] = None) -> List[str]:
         """The user-configured trigger word(s) as literal strings.
 
         ``triggerWord`` is a plain string the user types in (e.g. ``[AI]``);
         comma-separated values are all accepted. These are matched at the START
         of an incoming message, and stripped from outgoing replies.
         """
-        raw = (self.config.triggerWord or '').strip()
+        cfg = cfg or self.config
+        raw = (cfg.triggerWord or '').strip()
         return [p.strip() for p in re.split(r'[,，]', raw) if p.strip()]
 
-    def _compile_triggers(self) -> List[re.Pattern]:
+    def _compile_literal_triggers(self, cfg: AiConfig) -> List[re.Pattern]:
+        """只编译用户输入的触发词（必须开头）。私聊用这个。"""
         pats: List[re.Pattern] = []
-        # 1) The user's trigger word: the message must START with it.
-        for w in self._trigger_literals():
+        for w in self._trigger_literals(cfg):
             try:
                 pats.append(re.compile(r'^\s*' + re.escape(w), re.IGNORECASE))
             except re.error:
                 continue
-        # 2) Optional advanced regex (searched anywhere).
-        raw = (self.config.triggerRegex or '').strip()
+        return pats
+
+    def _compile_triggers(self, cfg: Optional[AiConfig] = None) -> List[re.Pattern]:
+        cfg = cfg or self.config
+        pats: List[re.Pattern] = self._compile_literal_triggers(cfg)
+        # 2) Optional advanced regex (searched anywhere). 高级用法：任意位置匹配。
+        raw = (cfg.triggerRegex or '').strip()
         for p in [x.strip() for x in re.split(r'[,，]', raw) if x.strip()]:
             try:
                 pats.append(re.compile(p))
@@ -192,25 +230,41 @@ class AiBot:
                 return True
         return False
 
-    def _should_reply(self, ev: dict) -> bool:
-        cfg = self.config
+    def _should_reply(self, ev: dict, cfg: Optional[AiConfig] = None) -> bool:
+        """是否需要回复。
+
+        群聊与私聊是**互斥的两套规则**，早先的 ``elif`` 写法会让私聊消息掉进
+        群聊分支（``triggerRegex`` 因此泄漏到私聊），这里改成私聊独立 return。
+        """
+        cfg = cfg or self._effective(ev)
         if self._is_blacklisted(str(ev.get('senderId') or ev.get('userId') or '')):
             return False
+
+        content = ev.get('content') or ''
+
         if ev.get('isPrivate'):
-            # 私聊（聊天页面）：默认每条都回，不用触发词。
+            # ---- 私聊（好友 / 临时会话）----
             if not cfg.privateReplyEnabled:
                 return False
             if cfg.privateAlwaysReply:
                 return True
-        elif ev.get('mentioned') and cfg.mentionReply:
+            # 「私聊每条都回」关闭时，私聊也按触发规则判断（与群聊同一套），
+            # 但绝不使用 triggerRegex —— 那是给群聊定制的高级规则。
+            if cfg.triggerEnabled:
+                for pat in self._compile_literal_triggers(cfg):
+                    if pat.search(content):
+                        return True
+            return False
+
+        # ---- 群聊 ----
+        if ev.get('mentioned') and cfg.mentionReply:
             return True
-        content = ev.get('content') or ''
         if cfg.triggerEnabled:
-            for pat in self._compile_triggers():
+            for pat in self._compile_triggers(cfg):
                 if pat.search(content):
                     return True
-        if not ev.get('isPrivate') and cfg.autoReply \
-                and random.randint(1, 100) <= max(0, min(100, cfg.autoReplyChance)):
+        if cfg.autoReply and random.randint(
+                1, 100) <= max(0, min(100, cfg.autoReplyChance)):
             return True
         return False
 
@@ -250,14 +304,17 @@ class AiBot:
         conv = self._conv_key(ev)
         # 好感度按群记；私聊统一放在 'private' 这个桶里（同一个人跨群私聊分数一致）
         aff_key = 'private' if is_private else group_id
+        # 该会话的生效配置（单群 / 单私聊可能覆盖了全局）—— 只解析一次，
+        # 之后全程用 cfg，避免出现「触发判定用覆盖值、冷却却用全局值」的撕裂。
+        cfg = self._effective(ev)
         if content:
-            self._context(conv).append(f'{sender}: {content}')
+            self._context(conv, cfg).append(f'{sender}: {content}')
 
-        if not self.config.enabled or not self._should_reply(ev):
+        if not cfg.enabled or not self._should_reply(ev, cfg):
             return
 
         now = time.time()
-        cooldown = int(self.config.cooldownSeconds or 0)
+        cooldown = int(cfg.cooldownSeconds or 0)
         if cooldown and now - self._last_reply_at.get(conv, 0) < cooldown:
             return
         # Record the attempt before calling the model: a failing LLM must not be
@@ -265,24 +322,24 @@ class AiBot:
         self._last_reply_at[conv] = now
 
         reply = self._ask(conv, sender, content, user_id,
-                          aff_key=aff_key, is_private=is_private)
+                          aff_key=aff_key, is_private=is_private, cfg=cfg)
         if not reply:
             return
-        reply = self._sanitize_reply(reply)
+        reply = self._sanitize_reply(reply, cfg)
         if not reply:
             return
         sent = 0
         # 只引用第一条：把触发消息的 id 作为消息段第一位（不用 LLM 参与）。
-        quote = str(ev.get('messageId') or '') if self.config.quoteReply else ''
-        for idx, line in enumerate(self._split_reply(reply)):
+        quote = str(ev.get('messageId') or '') if cfg.quoteReply else ''
+        for idx, line in enumerate(self._split_reply(reply, cfg)):
             reply_to = quote if idx == 0 else ''
             if is_private:
                 ok = self._send_private(user_id, line, reply_to)
             else:
-                at = user_id if self.config.atReply else ''
+                at = user_id if cfg.atReply else ''
                 ok = self._send_group(group_id, line, at, reply_to)
             if ok:
-                self._context(conv).append(f'我: {line}')
+                self._context(conv, cfg).append(f'我: {line}')
                 sent += 1
             time.sleep(0.6)
         if sent and self._affinity is not None:
@@ -292,8 +349,9 @@ class AiBot:
                 self._log('warn', '好感度更新失败: ' + str(e))
 
     def _ask(self, group_id: str, sender: str, content: str, sender_id: str = '',
-             aff_key: str = '', is_private: bool = False) -> str:
-        cfg = self.config
+             aff_key: str = '', is_private: bool = False,
+             cfg: Optional[AiConfig] = None) -> str:
+        cfg = cfg or self.config
         try:
             provider = llm.create_provider(cfg)
         except llm.LLMError as e:
@@ -302,7 +360,7 @@ class AiBot:
         try:
             if cfg.contextEnabled:
                 history = self._build_history(group_id,
-                                              int(cfg.contextTokenBudget or 0))
+                                              int(cfg.contextTokenBudget or 0), cfg)
             else:
                 history = ''
             lines = history or f'{sender}: {content}'
@@ -310,7 +368,7 @@ class AiBot:
                 user = f'以下是你们最近的私聊记录：\n{lines}\n\n'
             else:
                 user = f'以下是 QQ 群最近的聊天记录：\n{lines}\n\n'
-            searched = self._maybe_search(content)
+            searched = self._maybe_search(content, cfg)
             if searched:
                 user += ('我刚查到的联网搜索结果（可能过时，仅供参考；'
                          '能用就用，别编造）：\n' + searched + '\n\n')
@@ -340,9 +398,16 @@ class AiBot:
         text = re.sub(r'^```.*?\n|\n```$', '', text, flags=re.DOTALL).strip()
         # strip a leading "我:" etc.
         text = re.sub(r'^(?:我|AI|助手)\s*[:：]\s*', '', text)
-        return text.strip().strip('"“”').strip()
+        # 对称地剥掉成对引号；原实现只剥开头，会把 `他说“你好”` 变成 `他说“你好`。
+        for quote in ('"', '“”'):
+            if len(quote) == 2:
+                if text.startswith(quote[0]) and text.endswith(quote[1]):
+                    text = text[1:-1].strip()
+            elif text.startswith(quote) and text.endswith(quote) and len(text) > 1:
+                text = text[1:-1].strip()
+        return text.strip()
 
-    def _sanitize_reply(self, text: str) -> str:
+    def _sanitize_reply(self, text: str, cfg: Optional[AiConfig] = None) -> str:
         """Final guard before sending.
 
         - Remove the trigger word(s) (e.g. ``[AI]``) so the bot can never inject a
@@ -350,12 +415,12 @@ class AiBot:
         - Block rude words and the literal ``纯净输出`` leak.
         Returns '' when the whole reply must be dropped.
         """
-        cfg = self.config
+        cfg = cfg or self.config
         text = (text or '').strip()
         if not text:
             return ''
         if cfg.stripTrigger:
-            for tok in self._trigger_literals():
+            for tok in self._trigger_literals(cfg):
                 text = re.sub(re.escape(tok), '', text, flags=re.IGNORECASE)
             text = re.sub(r'\s{2,}', ' ', text).strip()
         if not text:
@@ -368,8 +433,8 @@ class AiBot:
                 return ''
         return text
 
-    def _split_reply(self, text: str) -> List[str]:
-        cfg = self.config
+    def _split_reply(self, text: str, cfg: Optional[AiConfig] = None) -> List[str]:
+        cfg = cfg or self.config
         limit = max(1, int(cfg.maxCharsPerMessage or 120))
         max_n = max(1, int(cfg.maxReplyMessages or 2))
         parts: List[str] = []
@@ -380,6 +445,15 @@ class AiBot:
                     parts.append(seg)
                     seg = ''
                 else:
-                    parts.append(seg[:limit])
-                    seg = seg[limit:]
+                    # 按字素簇切，避免把 emoji / 组合字符劈成两半
+                    head = seg[:limit]
+                    cut = len(head)
+                    while cut > 1 and _is_high_surrogate(head[cut - 1]):
+                        cut -= 1
+                    parts.append(seg[:cut])
+                    seg = seg[cut:]
         return [p for p in parts if p][:max_n]
+
+
+def _is_high_surrogate(ch: str) -> bool:
+    return '\ud800' <= ch <= '\udbff'

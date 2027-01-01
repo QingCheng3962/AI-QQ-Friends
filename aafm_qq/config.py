@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 from dataclasses import dataclass, field, fields, asdict
 from typing import Any, Dict, List, Optional
 
@@ -234,7 +235,7 @@ class SongConfig:
     request is not "answered" by the large model as well.
     """
     enabled: bool = True
-    trigger: str = '[点歌]'
+    trigger: str = '/点歌'
     platform: str = 'auto'
     cooldownSeconds: int = 4            # 同一群两次点歌的最小间隔
     timeoutSeconds: int = 8             # 搜索接口超时
@@ -244,7 +245,7 @@ class SongConfig:
 
     def validate(self) -> None:
         self.enabled = bool(self.enabled)
-        self.trigger = str(self.trigger or '').strip() or '[点歌]'
+        self.trigger = str(self.trigger or '').strip() or '/点歌'
         if self.platform not in ('auto', 'qq', '163'):
             self.platform = 'auto'
         self.cooldownSeconds = _clamp_int(self.cooldownSeconds, 0, 3600)
@@ -262,12 +263,12 @@ class AffinityConfig:
     maximum: int = 100         # 上限
     gainPerChat: int = 2       # 每次被搭话 +N
     dailyCap: int = 20         # 每人每天最多 +N（0=不限制）
-    queryTrigger: str = '[好感度]'
+    queryTrigger: str = '/好感度'
     promptHint: bool = True    # 把好感度写进人设提示词，影响语气
     persist: bool = True       # 落盘到 affinity.json
     # 每日签到：[签到] 每天一次，额外加好感度（不受「每人每天上限」限制）。
     checkinEnabled: bool = True
-    checkinTrigger: str = '[签到]'
+    checkinTrigger: str = '/签到'
     checkinGain: int = 5       # 每次签到加多少好感度
 
     def validate(self) -> None:
@@ -276,11 +277,11 @@ class AffinityConfig:
         self.start = _clamp_int(self.start, 0, self.maximum)
         self.gainPerChat = _clamp_int(self.gainPerChat, 0, 100)
         self.dailyCap = _clamp_int(self.dailyCap, 0, 100000)
-        self.queryTrigger = str(self.queryTrigger or '').strip() or '[好感度]'
+        self.queryTrigger = str(self.queryTrigger or '').strip() or '/好感度'
         self.promptHint = bool(self.promptHint)
         self.persist = bool(self.persist)
         self.checkinEnabled = bool(self.checkinEnabled)
-        self.checkinTrigger = str(self.checkinTrigger or '').strip() or '[签到]'
+        self.checkinTrigger = str(self.checkinTrigger or '').strip() or '/签到'
         self.checkinGain = _clamp_int(self.checkinGain, 0, 100)
 
 
@@ -373,7 +374,7 @@ class MiscConfig:
     （按来源各自记住最近推过的 id，越点越多、不重复）。
     """
     videoEnabled: bool = True
-    videoTrigger: str = '[视频推荐]'
+    videoTrigger: str = '/视频推荐'
     # anime=番剧追番榜（默认）/ home=B 站首页推荐 / hot=B 站首页热门 /
     # rank=B 站全站排行 / fav=我的收藏夹（要 Cookie）
     videoSource: str = 'anime'
@@ -392,7 +393,7 @@ class MiscConfig:
 
     def validate(self) -> None:
         self.videoEnabled = bool(self.videoEnabled)
-        self.videoTrigger = str(self.videoTrigger or '').strip() or '[视频推荐]'
+        self.videoTrigger = str(self.videoTrigger or '').strip() or '/视频推荐'
         src = str(self.videoSource or 'anime').strip().lower()
         self.videoSource = src if src in VIDEO_SOURCES else 'anime'
         self.videoCount = _clamp_int(self.videoCount, 1, 10)
@@ -416,6 +417,117 @@ class MiscConfig:
         return VIDEO_SOURCES.get(self.videoSource or 'anime', VIDEO_SOURCES['anime'])
 
 
+@dataclass
+class PlayConfig:
+    """玩法中心：签到 / 积分 / 商店 / 任务 / 小游戏（全部本地规则，不经过大模型）。
+
+    所有命令都沿用「消息以触发词开头」的约定；命中后由 ``aafm_qq.play.Play`` 消费，
+    不会落到聊天 AI。数值都在这里集中配置，数据结构存在 ``play.db``（SQLite）。
+    """
+    enabled: bool = True
+    # ---- 触发词 ----
+    signTrigger: str = '/签到'
+    pointsTrigger: str = '/积分'
+    profileTrigger: str = '/我的'
+    shopTrigger: str = '/商店'
+    buyTrigger: str = '/购买'
+    makeupTrigger: str = '/补签'
+    doubleTrigger: str = '/翻倍卡'
+    fortuneTrigger: str = '/运势'
+    rankTrigger: str = '/排行榜'
+    taskTrigger: str = '/任务'
+    claimTrigger: str = '/领取'
+    rpsTrigger: str = '/猜拳'
+    diceTrigger: str = '/骰子'
+    redpacketTrigger: str = '/红包'
+    grabTrigger: str = '/抢红包'
+    quizTrigger: str = '/答题'
+    answerTrigger: str = '/答案'
+    lotteryTrigger: str = '/抽奖'
+    titleTrigger: str = '/称号'
+    helpTrigger: str = '/玩法'
+    helpAlias: str = '/帮助'     # 帮助的第二个触发词（和 helpTrigger 等价）
+    # ---- 签到 / 积分 ----
+    signBase: int = 10                  # 签到基础积分
+    signStreakBonus: int = 2            # 每多连签一天额外 +N
+    signStreakBonusCap: int = 10        # 连签加成上限
+    fortuneBonusMin: int = 1            # 每日运势积分下限
+    fortuneBonusMax: int = 5            # 每日运势积分上限
+    chatPoints: int = 1                 # 每条群消息 +N 积分
+    chatPointsDailyCap: int = 20        # 聊天积分每人每天上限
+    # ---- 每日任务 ----
+    taskChatTarget: int = 10            # 今日群聊 N 条
+    taskChatReward: int = 6
+    taskSignReward: int = 5
+    taskPlayReward: int = 8             # 今日使用任意玩法命令 1 次
+    # ---- 商店 / 卡券 ----
+    makeupPrice: int = 30               # 补签卡价格
+    doublePrice: int = 50               # 翻倍卡价格
+    doubleMultiplier: int = 2           # 翻倍卡倍数
+    titlePrice: int = 100               # 称号价格
+    titles: str = '本群话痨,卷王,夜猫子,锦鲤,欧皇'
+    # ---- 小游戏 ----
+    rpsStake: int = 5                   # 猜拳押注积分
+    diceReward: int = 5                 # 骰子掷出 6 的奖励
+    redpacketMin: int = 10              # 红包最少总积分
+    redpacketMaxCount: int = 10         # 红包最多个数
+    redpacketExpireSeconds: int = 600   # 红包有效期
+    quizReward: int = 15                # 答题奖励
+    quizTimeoutSeconds: int = 60        # 答题有效期
+    lotteryMin: int = 5                 # 抽奖保底
+    lotteryMax: int = 30                # 抽奖普通上限
+    lotteryJackpot: int = 88            # 抽奖大奖
+
+    def validate(self) -> None:
+        self.enabled = bool(self.enabled)
+        for f in (
+            'signTrigger', 'pointsTrigger', 'profileTrigger', 'shopTrigger',
+            'buyTrigger', 'makeupTrigger', 'doubleTrigger', 'fortuneTrigger',
+            'rankTrigger', 'taskTrigger', 'claimTrigger', 'rpsTrigger',
+            'diceTrigger', 'redpacketTrigger', 'grabTrigger', 'quizTrigger',
+            'answerTrigger', 'lotteryTrigger', 'titleTrigger', 'helpTrigger',
+            'helpAlias',
+        ):
+            val = str(getattr(self, f) or '').strip()
+            if not val:
+                val = PlayConfig.__dataclass_fields__[f].default
+            setattr(self, f, val)
+        self.signBase = _clamp_int(self.signBase, 0, 100000)
+        self.signStreakBonus = _clamp_int(self.signStreakBonus, 0, 1000)
+        self.signStreakBonusCap = _clamp_int(self.signStreakBonusCap, 0, 1000)
+        self.fortuneBonusMin = _clamp_int(self.fortuneBonusMin, 0, 10000)
+        self.fortuneBonusMax = _clamp_int(self.fortuneBonusMax, self.fortuneBonusMin, 10000)
+        self.chatPoints = _clamp_int(self.chatPoints, 0, 1000)
+        self.chatPointsDailyCap = _clamp_int(self.chatPointsDailyCap, 0, 100000)
+        self.taskChatTarget = _clamp_int(self.taskChatTarget, 1, 1000)
+        self.taskChatReward = _clamp_int(self.taskChatReward, 0, 10000)
+        self.taskSignReward = _clamp_int(self.taskSignReward, 0, 10000)
+        self.taskPlayReward = _clamp_int(self.taskPlayReward, 0, 10000)
+        self.makeupPrice = _clamp_int(self.makeupPrice, 0, 1000000)
+        self.doublePrice = _clamp_int(self.doublePrice, 0, 1000000)
+        self.doubleMultiplier = _clamp_int(self.doubleMultiplier, 2, 10)
+        self.titlePrice = _clamp_int(self.titlePrice, 0, 1000000)
+        self.titles = str(self.titles or '').strip()
+        self.rpsStake = _clamp_int(self.rpsStake, 0, 100000)
+        self.diceReward = _clamp_int(self.diceReward, 0, 100000)
+        self.redpacketMin = _clamp_int(self.redpacketMin, 1, 1000000)
+        self.redpacketMaxCount = _clamp_int(self.redpacketMaxCount, 1, 50)
+        self.redpacketExpireSeconds = _clamp_int(self.redpacketExpireSeconds, 30, 86400)
+        self.quizReward = _clamp_int(self.quizReward, 0, 100000)
+        self.quizTimeoutSeconds = _clamp_int(self.quizTimeoutSeconds, 10, 3600)
+        self.lotteryMin = _clamp_int(self.lotteryMin, 0, 100000)
+        self.lotteryMax = _clamp_int(self.lotteryMax, self.lotteryMin, 100000)
+        self.lotteryJackpot = _clamp_int(self.lotteryJackpot, self.lotteryMax, 10000000)
+
+    def title_list(self) -> List[str]:
+        out: List[str] = []
+        for t in re.split(r'[,，\s]+', str(self.titles or '')):
+            t = t.strip()
+            if t and t not in out:
+                out.append(t)
+        return out
+
+
 # Sub-dataclasses nested inside AppConfig (JSON object -> validated instance).
 _NESTED_CONFIGS = {
     'ai': AiConfig,
@@ -424,6 +536,7 @@ _NESTED_CONFIGS = {
     'poke': PokeConfig,
     'requests': RequestConfig,
     'misc': MiscConfig,
+    'play': PlayConfig,
 }
 
 
@@ -444,6 +557,7 @@ class AppConfig:
     poke: PokeConfig = field(default_factory=PokeConfig)
     requests: RequestConfig = field(default_factory=RequestConfig)
     misc: MiscConfig = field(default_factory=MiscConfig)
+    play: PlayConfig = field(default_factory=PlayConfig)
 
     def active(self) -> OneBotConfig:
         return self.napcat if self.framework == 'napcat' else self.snowluma

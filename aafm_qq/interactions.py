@@ -22,6 +22,7 @@ from typing import Callable, Optional
 from . import song
 from .affinity import Affinity
 from .config import AppConfig
+from .play import Play
 
 
 def _after_trigger(content: str, trigger: str) -> Optional[str]:
@@ -39,22 +40,50 @@ class Interactions:
     def __init__(self, config: AppConfig,
                  send_group: Callable[[str, str, str], bool],
                  send_music: Callable[..., bool],
-                 on_log: Callable[[str, str], None]) -> None:
+                 on_log: Callable[[str, str], None],
+                 play_store=None) -> None:
         self.config = config
         self._send_group = send_group     # (groupId, text, atSender) -> bool
         self._send_music = send_music     # (**card kwargs) -> bool
         self._log = on_log                # (level, message)
         self.affinity = Affinity(config.affinity, on_log)
+        # 玩法中心：签到 / 积分 / 商店 / 任务 / 小游戏（数据存 play.db）
+        self.play = Play(config.play, self._play_send, on_log,
+                         affinity=self.affinity, store=play_store)
+        # 玩法签到自带的好感度签到也要尊重单群覆盖里的「启用每日签到」
+        self.play.checkin_gate = lambda gid: bool(
+            self._effective('group', gid, 'affinity').checkinEnabled)
         self._last_song_at: dict = {}
         # 视频推荐：**全服共用**冷却（谁的请求都算），以及每个来源「最近推过」的 id
         self._video_last_at: float = 0.0
         self._video_seen: dict = {}
         self._lock = threading.Lock()
+        # 单群 / 单私聊覆盖配置（aafm_qq.scopes.ScopeStore）
+        self._scopes = None
+
+    def attach_scopes(self, scopes) -> None:
+        self._scopes = scopes
+
+    def _effective(self, kind: str, scope_id: str, section: str):
+        """某群在某段上的生效配置（无覆盖时返回全局对象本身）。"""
+        base = {'song': self.config.song, 'misc': self.config.misc,
+                'affinity': self.config.affinity}[section]
+        if self._scopes is None or not scope_id:
+            return base
+        try:
+            return self._scopes.effective(base, kind, scope_id, section)
+        except Exception:  # noqa: BLE001
+            return base
 
     def load(self, config: AppConfig) -> None:
         """Re-point at a freshly validated config (GUI mutates it in place)."""
         self.config = config
         self.affinity.config = config.affinity
+        self.play.load(config.play)
+
+    def _play_send(self, group_id: str, text: str, at_sender: str = '') -> bool:
+        """玩法中心发群消息（复用统一的发送回调，签名兼容 send_group）。"""
+        return self._send_group(group_id, text, at_sender)
 
     # ------------------------------------------------------------------
     def handle(self, ev: dict) -> bool:
@@ -66,20 +95,37 @@ class Interactions:
         sender = ev.get('sender') or '群友'
         sender_id = str(ev.get('senderId') or '')
 
-        song_cfg = self.config.song
+        # 该群的生效配置（单群可覆盖点歌 / 视频 / 好感度 / 签到的开关）
+        song_cfg = self._effective('group', group_id, 'song')
+        misc_cfg = self._effective('group', group_id, 'misc')
+        aff_cfg = self._effective('group', group_id, 'affinity')
+
+        # 玩法中心：先记录聊天积分 / 任务进度，再尝试匹配它的命令
+        try:
+            self.play.observe(group_id, sender_id, sender)
+        except Exception:  # noqa: BLE001
+            pass
+
         if song_cfg.enabled:
             keyword = _after_trigger(content, song_cfg.trigger)
             if keyword is not None:
-                self._on_song(group_id, sender_id, keyword, ev)
+                self._on_song(group_id, sender_id, keyword, ev, song_cfg)
                 return True
 
-        misc_cfg = self.config.misc
         if misc_cfg.videoEnabled and _after_trigger(content, misc_cfg.videoTrigger) is not None:
-            self._on_video(group_id, sender, sender_id)
+            self._on_video(group_id, sender, sender_id, misc_cfg)
             return True
 
-        aff_cfg = self.config.affinity
-        if aff_cfg.checkinEnabled and _after_trigger(content, aff_cfg.checkinTrigger) is not None:
+        # 玩法中心（签到 / 积分 / 商店 / 任务 / 小游戏）
+        try:
+            if self.play.handle(content, group_id, sender_id, sender):
+                return True
+        except Exception as e:  # noqa: BLE001
+            self._log('error', '玩法中心出错: ' + str(e))
+
+        # 玩法中心关闭时，仍保留只加好感度的旧版签到
+        if (not self.play.enabled and aff_cfg.checkinEnabled
+                and _after_trigger(content, aff_cfg.checkinTrigger) is not None):
             self._on_checkin(group_id, sender, sender_id)
             return True
         if aff_cfg.enabled and _after_trigger(content, aff_cfg.queryTrigger) is not None:
@@ -90,8 +136,9 @@ class Interactions:
     # ------------------------------------------------------------------
     # 点歌
     # ------------------------------------------------------------------
-    def _on_song(self, group_id: str, sender_id: str, keyword: str, ev: dict) -> None:
-        cfg = self.config.song
+    def _on_song(self, group_id: str, sender_id: str, keyword: str, ev: dict,
+                 cfg=None) -> None:
+        cfg = cfg or self.config.song
         now = time.time()
         cooldown = int(cfg.cooldownSeconds or 0)
         with self._lock:
@@ -105,11 +152,12 @@ class Interactions:
                 sender_id)
             return
         threading.Thread(target=self._do_song,
-                         args=(group_id, sender_id, keyword, ev),
+                         args=(group_id, sender_id, keyword, ev, cfg),
                          daemon=True).start()
 
-    def _do_song(self, group_id: str, sender_id: str, keyword: str, ev: dict) -> None:
-        cfg = self.config.song
+    def _do_song(self, group_id: str, sender_id: str, keyword: str, ev: dict,
+                 cfg=None) -> None:
+        cfg = cfg or self.config.song
         gname = ev.get('groupName') or group_id
         self._log('info', f'[{gname}] 点歌: {keyword}')
         try:
@@ -138,8 +186,9 @@ class Interactions:
     # ------------------------------------------------------------------
     # 视频推荐（群里推一批 B 站视频；全服共用冷却，冷却过后再点会换一批新的）
     # ------------------------------------------------------------------
-    def _on_video(self, group_id: str, player: str, sender_id: str) -> None:
-        cfg = self.config.misc
+    def _on_video(self, group_id: str, player: str, sender_id: str,
+                  cfg=None) -> None:
+        cfg = cfg or self.config.misc
         if not cfg.videoEnabled:
             return
         if (cfg.videoSource or '') == 'fav' and not (cfg.biliCookie or '').strip():
@@ -166,11 +215,12 @@ class Interactions:
             return
         self._log('info', f'[视频推荐] {player} 要推荐（{cfg.source_name()}，正在抓一批新的）')
         threading.Thread(target=self._video_worker,
-                         args=(group_id, player, sender_id), daemon=True).start()
+                         args=(group_id, player, sender_id, cfg), daemon=True).start()
 
-    def _video_worker(self, group_id: str, player: str, sender_id: str) -> None:
+    def _video_worker(self, group_id: str, player: str, sender_id: str,
+                      cfg=None) -> None:
         from . import bilibili
-        cfg = self.config.misc
+        cfg = cfg or self.config.misc
         source = cfg.videoSource or 'anime'
         # 换收藏夹就当换了个来源，别把上一个夹子的「推过」记录带过来
         seen_key = source if source != 'fav' else 'fav:%d' % int(cfg.biliFavMediaId or 0)
